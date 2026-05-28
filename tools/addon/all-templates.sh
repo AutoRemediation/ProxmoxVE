@@ -7,11 +7,11 @@
 function header_info {
   clear
   cat <<"EOF"
-   ___   ____  ______               __     __
+   ___    ____  ______                __     __
   / _ | / / / /_  __/__ __ _  ___  / /__ _/ /____ ___
  / __ |/ / /   / / / -_)  ' \/ _ \/ / _ `/ __/ -_|_-<
 /_/ |_/_/_/   /_/  \__/_/_/_/ .__/_/\_,_/\__/\__/___/
-                           /_/
+                            /_/
 EOF
 }
 
@@ -49,20 +49,18 @@ declare -f init_tool_telemetry &>/dev/null && init_tool_telemetry "all-templates
 
 function validate_container_id() {
   local ctid="$1"
-  # Check if ID is numeric
   if ! [[ "$ctid" =~ ^[0-9]+$ ]]; then
     return 1
   fi
-  # Check if config file exists for VM or LXC
   if [[ -f "/etc/pve/qemu-server/${ctid}.conf" ]] || [[ -f "/etc/pve/lxc/${ctid}.conf" ]]; then
     return 1
   fi
-  # Check if ID is used in LVM logical volumes
   if lvs --noheadings -o lv_name 2>/dev/null | grep -qE "(^|[-_])${ctid}($|[-_])"; then
     return 1
   fi
   return 0
 }
+
 function get_valid_container_id() {
   local suggested_id="${1:-$(pvesh get /cluster/nextid)}"
   while ! validate_container_id "$suggested_id"; do
@@ -70,6 +68,7 @@ function get_valid_container_id() {
   done
   echo "$suggested_id"
 }
+
 function cleanup_ctid() {
   if pct status $CTID &>/dev/null; then
     if [ "$(pct status $CTID | awk '{print $2}')" == "running" ]; then
@@ -83,10 +82,13 @@ function cleanup_ctid() {
 if systemctl is-active -q ping-instances.service; then
   systemctl stop ping-instances.service
 fi
+
 header_info
 echo "Loading..."
 pveam update >/dev/null 2>&1
+
 whiptail --backtitle "Proxmox VE Helper Scripts" --title "All Templates" --yesno "This will allow for the creation of one of the many Template LXC Containers. Proceed?" 10 68
+
 TEMPLATE_MENU=()
 MSG_MAX_LENGTH=0
 while read -r TAG ITEM; do
@@ -94,24 +96,38 @@ while read -r TAG ITEM; do
   ((${#ITEM} + OFFSET > MSG_MAX_LENGTH)) && MSG_MAX_LENGTH=${#ITEM}+OFFSET
   TEMPLATE_MENU+=("$ITEM" "$TAG " "OFF")
 done < <(pveam available)
+
 TEMPLATE=$(whiptail --backtitle "Proxmox VE Helper Scripts" --title "All Template LXCs" --radiolist "\nSelect a Template LXC to create:\n" 16 $((MSG_MAX_LENGTH + 58)) 10 "${TEMPLATE_MENU[@]}" 3>&1 1>&2 2>&3 | tr -d '"')
+
 [ -z "$TEMPLATE" ] && {
   whiptail --backtitle "Proxmox VE Helper Scripts" --title "No Template LXC Selected" --msgbox "It appears that no Template LXC container was selected" 10 68
   msg "Done"
   exit
 }
 
-# Setup script environment
-NAME=$(echo "$TEMPLATE" | grep -oE '^[^-]+-[^-]+')
+# --- AUTOMATED NAME GENERATION ---
+# Extract base name
+BASE_NAME=$(echo "$TEMPLATE" | grep -oE '^[^-]+-[^-]+')
+NAME=$BASE_NAME
+
+# Loop to grow the name until it is unique
+info "Checking for hostname conflicts..."
+while true; do
+  # Check if hostname exists in pct list (3rd column)
+  if ! pct list 2>/dev/null | awk '{print $3}' | grep -qWx "$NAME"; then
+    break
+  fi
+  # If it exists, append a random character and try again
+  RAND_CHAR=$(tr -dc 'a-z0-9' < /dev/urandom | head -c 1)
+  NAME="${NAME}${RAND_CHAR}"
+done
+info "Assigned unique name: $NAME"
+
 PASS="$(openssl rand -base64 8)"
 
-# Get valid Container ID
-CTID=$(pvesh get /cluster/nextid)
-if ! validate_container_id "$CTID"; then
-  warn "Container ID $CTID is already in use."
-  CTID=$(get_valid_container_id "$CTID")
-  info "Using next available ID: $CTID"
-fi
+# Get valid Container ID (Automated)
+CTID=$(get_valid_container_id)
+info "Assigned unique VMID: $CTID"
 
 PCT_OPTIONS="
     -features keyctl=1,nesting=1
@@ -128,7 +144,6 @@ DEFAULT_PCT_OPTIONS=(
   -arch $(dpkg --print-architecture)
 )
 
-# Set the CONTENT and CONTENT_LABEL variables
 function select_storage() {
   local CLASS=$1
   local CONTENT
@@ -145,7 +160,6 @@ function select_storage() {
   *) false || die "Invalid storage class." ;;
   esac
 
-  # Query all storage locations
   local -a MENU
   while read -r line; do
     local TAG=$(echo $line | awk '{print $1}')
@@ -159,7 +173,6 @@ function select_storage() {
     MENU+=("$TAG" "$ITEM" "OFF")
   done < <(pvesm status -content $CONTENT | awk 'NR>1')
 
-  # Select storage location
   if [ $((${#MENU[@]} / 3)) -eq 0 ]; then
     warn "'$CONTENT_LABEL' needs to be selected for at least one storage location."
     die "Unable to detect valid storage location."
@@ -176,37 +189,30 @@ function select_storage() {
     printf $STORAGE
   fi
 }
+
 header_info
-# Get template storage
 TEMPLATE_STORAGE=$(select_storage template)
 info "Using '$TEMPLATE_STORAGE' for template storage."
 
-# Get container storage
 CONTAINER_STORAGE=$(select_storage container)
 info "Using '$CONTAINER_STORAGE' for container storage."
 
-# Download template
 msg "Downloading LXC template (Patience)..."
 pveam download $TEMPLATE_STORAGE $TEMPLATE >/dev/null || die "A problem occured while downloading the LXC template."
 
-# Create variable for 'pct' options
 PCT_OPTIONS=(${PCT_OPTIONS[@]:-${DEFAULT_PCT_OPTIONS[@]}})
 [[ " ${PCT_OPTIONS[@]} " =~ " -rootfs " ]] || PCT_OPTIONS+=(-rootfs $CONTAINER_STORAGE:${PCT_DISK_SIZE:-8})
 
-# Create LXC
 msg "Creating LXC container..."
 pct create $CTID ${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE} ${PCT_OPTIONS[@]} >/dev/null ||
   die "A problem occured while trying to create container."
 
-# Save password
-echo "$NAME password: ${PASS}" >>~/$NAME.creds # file is located in the Proxmox root directory
+echo "$NAME password: ${PASS}" >>~/$NAME.creds
 
-# Start container
 msg "Starting LXC Container..."
 pct start "$CTID"
 sleep 5
 
-# Get container IP
 set +eEuo pipefail
 max_attempts=5
 attempt=1
@@ -228,18 +234,16 @@ if [[ -z $IP ]]; then
 fi
 
 set -eEuo pipefail
-# Start Proxmox VE Monitor-All if available
 if [[ -f /etc/systemd/system/ping-instances.service ]]; then
   systemctl start ping-instances.service
 fi
 
-# Success message
 header_info
 echo
-info "LXC container '$CTID' was successfully created, and its IP address is ${IP}."
+info "LXC container '$CTID' ($NAME) was successfully created!"
+info "IP Address: ${IP}"
 echo
-info "Proceed to the LXC console to complete the setup."
-echo
+info "Credentials saved to: ~/${NAME}.creds"
 info "login: root"
 info "password: $PASS"
 echo
